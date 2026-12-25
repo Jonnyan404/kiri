@@ -7,6 +7,7 @@ mod devsync;
 mod disk;
 mod copy;
 mod dns;
+mod emulator;
 mod fsnotify;
 mod firewall;
 mod fsview;
@@ -1107,6 +1108,10 @@ fn data_dirs() -> io::Result<container::Paths> {
     // An x86-64 guest (Intel Macs, WSL2) runs amd64 binaries natively.
     #[cfg(target_arch = "aarch64")]
     rosetta();
+    // An x86-64 guest has no Rosetta for Linux: arm64 images run through
+    // qemu-user, when the Mac shares it in.
+    #[cfg(target_arch = "x86_64")]
+    arm64_emulator();
     std::fs::create_dir_all(format!("{DATA}/volumes"))?;
     let root = PathBuf::from(DATA);
     let trash = root.join(".trash");
@@ -1167,6 +1172,32 @@ fn rosetta() {
     match sys::write_file("/proc/sys/fs/binfmt_misc/register", &rosetta::binfmt_line("/run/rosetta/rosetta")) {
         Ok(()) => rosetta::set_registered(),
         Err(e) => eprintln!("kiri-init: registering Rosetta: {e}"),
+    }
+}
+
+/// arm64 Linux binaries through qemu-user, when the Mac shares it in: arm64
+/// images then run as amd64 ones do on Apple silicon. Rosetta for Linux
+/// exists only on Apple silicon, so an Intel Mac downloads qemu-aarch64 on
+/// demand and shares it over virtiofs, mounted here at `/run/qemu`; the
+/// daemon registers a newly downloaded one with `RegisterEmulator`, and one
+/// already in the share at boot is registered here.
+#[cfg(target_arch = "x86_64")]
+fn arm64_emulator() {
+    sys::mkdir(c"/run/qemu", 0o755);
+    // The Mac shares it read-only too; nosuid and nodev as well, so nothing
+    // in the Mac's folder is ever executed with privilege.
+    let flags = libc::MS_RDONLY | libc::MS_NOSUID | libc::MS_NODEV;
+    if mount(c"qemu", c"/run/qemu", c"virtiofs", flags, None).is_err() {
+        return;
+    }
+    if let Err(e) = mount(c"binfmt_misc", c"/proc/sys/fs/binfmt_misc", c"binfmt_misc", 0, None) {
+        eprintln!("kiri-init: no binfmt_misc ({e}); arm64 images will not run");
+        return;
+    }
+    if let Some(version) = emulator::installed(std::path::Path::new(emulator::ROOT)) {
+        if let Err(e) = emulator::register(&version) {
+            eprintln!("kiri-init: registering qemu-aarch64 {version}: {e}");
+        }
     }
 }
 

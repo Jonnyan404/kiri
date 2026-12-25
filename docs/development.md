@@ -35,8 +35,14 @@ cross-compiled on Apple Silicon), the host for `x86_64-apple-darwin`
 buildx, released as `Kiri-<version>-x86_64.dmg`/`.tar.gz` with its own feed,
 `latest-mac-x86_64.json`. Each Mac gets its own app rather than one universal
 app, which would carry both builds of the docker tools. On Intel there is
-no Rosetta for Linux: amd64 images run natively, and images with no amd64
-build are refused.
+no Rosetta for Linux: amd64 images run natively, and arm64 ones through a
+static qemu-aarch64 the daemon downloads on first use into
+`~/.kiri/qemu/<version>/` (Debian's `qemu-user` package, SHA-256 checked;
+`KIRI_QEMU_DIR` points elsewhere) and shares read-only into the guest, where
+`kiri-init` registers it with binfmt_misc — at boot when it is already there,
+or on the daemon's `RegisterEmulator` request, so no VM restart is needed.
+Without it, images with no amd64 build are refused with that reason rather
+than failing later with `exec format error`.
 
 On Windows, `cargo xtask windows-dev` builds the Linux engine, Kiri Linux and
 Docker tools into `target/kiri-windows-x86_64` with a debug `kiri-win.exe`,
@@ -107,8 +113,10 @@ kiri UI ────┘
   patch that cuts virtio-pci reset waits from a scheduler tick to
   microseconds, one that hands big TCP to the host as GSO, one that keeps
   newly created FUSE files owner-readable, and an upstream GRO fix that keeps
-  forwarded packets segmentable. Rosetta is shared in over virtiofs and registered with
-  binfmt_misc.
+  forwarded packets segmentable. Rosetta is shared in over virtiofs and
+  registered with binfmt_misc; an Intel guest has no Rosetta, so a static
+  qemu-aarch64 is downloaded on demand, shared in and registered the same
+  way, for arm64 images.
 - **Guest agent**: a ~900 KB static Rust binary that is PID 1. One `poll()`
   loop serves the host, reaps children, forwards container output, relays
   ports, answers DNS and runs DHCP. `docker cp` and friends run in forked

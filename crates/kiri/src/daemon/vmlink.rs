@@ -1144,6 +1144,12 @@ impl VmLink {
         self.send("SetTime", |o| Msg::SetTime(now.as_nanos() as u64).encode(o))
     }
 
+    /// Registers a just-downloaded arm64 emulator (`/run/qemu/<version>/qemu-aarch64`)
+    /// with the guest's binfmt_misc, so arm64 images run without a restart.
+    pub fn register_emulator(&self, version: &str) -> io::Result<()> {
+        self.ack("RegisterEmulator", |o| Msg::RegisterEmulator { version }.encode(o))
+    }
+
     /// Tells the guest which stopped containers still exist; it deletes the rest.
     pub fn retain(&self, ids: &[String]) -> io::Result<()> {
         self.send("Retain", |o| kiri_proto::encode_retain(o, ids))

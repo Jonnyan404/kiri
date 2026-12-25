@@ -8,6 +8,24 @@ pub const DOCKER_CLI: (&str, &str) = ("29.9.2", "ea8a2ce5ac31f9f5f3fb711a7a485e1
 pub const COMPOSE: (&str, &str) = ("v5.8.0", "008b8fcf6c6d60340f5796626a0f0d51c042085793a9b1653343011727140b71");
 pub const BUILDX: (&str, &str) = ("v0.38.1", "6f20ba2437865311ef99015bf5d1039c3c8e4d2177c1c64aa41b134b5ecd3012");
 
+/// qemu-user for the Intel guest: its VM is x86-64 and Rosetta for Linux is
+/// Apple silicon only, so arm64 images run through a static qemu-aarch64,
+/// shared into the guest over virtiofs. Downloaded on demand into
+/// `~/.kiri/qemu/<version>/` (`crates/kiri/src/qemu.rs`), never bundled in
+/// the app. The binary is `usr/bin/qemu-aarch64` from Debian's `qemu-user`
+/// package (a maintained static-pie build); the pin is (version, package
+/// file, SHA-256 of the package, SHA-256 of the binary unpacked from it).
+pub const QEMU_AARCH64: (&str, &str, &str, &str) = (
+    "10.0.13",
+    "qemu-user_10.0.13+ds-0+deb13u1+b1_amd64.deb",
+    "cefc7dcd60f40603cce1bc5b94e8b931eea34f0e07b7e61fec450ed62e2641ba",
+    "d4aa1c68da16ec83de7517aaa976f536b8a0eb0b14aea7f3ff1f093a7ebbcb4e",
+);
+
+pub fn qemu_aarch64_url(file: &str) -> String {
+    format!("https://deb.debian.org/debian/pool/main/q/qemu/{file}")
+}
+
 /// Grype, Anchore's image scanner (Builds → Security): the Apple Silicon
 /// tarball from GitHub, `grype` inside. Downloaded on the first scan.
 pub const GRYPE: (&str, &str) = ("0.120.1", "cf97957fa467d25575ec2cc3228289f391ea51cf88b9cffc5f83dc03d4cbc732");

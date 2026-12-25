@@ -85,11 +85,30 @@ pub fn auth_label(auth: &str) -> &str {
     }
 }
 
-/// Pulls that may be shared: the image, the resolved platform, and the
-/// normalized sign-in (anonymous headers collapse together; real credentials
-/// hash deterministically).
-pub fn key(image: &str, platform: &Platform, auth: &str) -> String {
-    format!("{image}\n{platform}\n{auth}")
+/// Whether a pull of `wanted` may come back as the other architecture: on an
+/// Intel Mac an image with no amd64 build is fetched as linux/arm64 through
+/// qemu; on Apple silicon (and a Linux host with an amd64 binfmt rule) one
+/// with no arm64 build is fetched as linux/amd64 through Rosetta. A platform
+/// asked for outright never falls back. `intel_qemu` says this is an Intel
+/// Mac (which sets qemu up on demand), `rosetta_amd64` that amd64 can run
+/// through Rosetta or a binfmt rule.
+pub fn fallback_eligible(platform_query: Option<&str>, wanted: &Platform, intel_qemu: bool, rosetta_amd64: bool) -> bool {
+    if platform_query.is_some_and(|p| !p.is_empty()) {
+        return false;
+    }
+    if intel_qemu {
+        wanted.os == "linux" && wanted.architecture != "arm64"
+    } else {
+        rosetta_amd64 && wanted.os == "linux" && wanted.architecture != "amd64"
+    }
+}
+
+/// Pulls that may be shared: the image, the resolved platform, the
+/// normalized sign-in, and whether the pull may fall back to the other
+/// architecture. A pull that may and one that may not must not share a job:
+/// the follower would get an image for the platform it did not ask for.
+pub fn key(image: &str, platform: &Platform, auth: &str, fallback: bool) -> String {
+    format!("{image}\n{platform}\n{auth}\n{}", if fallback { "fallback" } else { "exact" })
 }
 
 /// Follows the pull of `key` under way, or starts one. True when this
@@ -224,7 +243,7 @@ mod tests {
     #[test]
     fn a_second_client_follows_the_pull_under_way() {
         let p = resolve_platform(None);
-        let k = key("test/share:1", &p, "anonymous");
+        let k = key("test/share:1", &p, "anonymous", false);
         let (a, lead) = join(&k);
         assert!(lead);
         a.job.send(json!({"status": "Pulling from test/share", "id": "1"}));
@@ -257,7 +276,7 @@ mod tests {
     #[test]
     fn the_last_client_leaving_cancels_it() {
         let p = resolve_platform(None);
-        let k = key("test/cancel:1", &p, "anonymous");
+        let k = key("test/cancel:1", &p, "anonymous", false);
         let (a, _) = join(&k);
         let (b, lead) = join(&k);
         assert!(!lead);
@@ -279,7 +298,7 @@ mod tests {
     #[test]
     fn a_client_hanging_up_mid_pull_stops_it() {
         let p = resolve_platform(None);
-        let (follower, _) = join(&key("test/hangup:1", &p, "anonymous"));
+        let (follower, _) = join(&key("test/hangup:1", &p, "anonymous", false));
         let job = follower.job.clone();
         let (mut daemon_end, client_end) = UnixStream::pair().unwrap();
         // Quiet, then Ctrl-C: the check finds it gone.
@@ -290,7 +309,7 @@ mod tests {
         assert!(job.cancel.is_cancelled());
         job.finish();
         // Mid-stream: the write fails.
-        let (follower, _) = join(&key("test/hangup:2", &p, "anonymous"));
+        let (follower, _) = join(&key("test/hangup:2", &p, "anonymous", false));
         let job = follower.job.clone();
         let (mut daemon_end, client_end) = UnixStream::pair().unwrap();
         drop(client_end);
@@ -307,10 +326,10 @@ mod tests {
         let anon = auth_key("");
         let user_a = auth_key(&b64(r#"{"username":"alice","password":"secret"}"#));
         let user_b = auth_key(&b64(r#"{"username":"bob","password":"secret"}"#));
-        let (a, _) = join(&key("test/apart:1", &arm64, &anon));
-        let (b, lead_b) = join(&key("test/apart:1", &amd64, &anon));
-        let (c, lead_c) = join(&key("test/apart:1", &arm64, &user_a));
-        let (d, lead_d) = join(&key("test/apart:1", &arm64, &user_b));
+        let (a, _) = join(&key("test/apart:1", &arm64, &anon, false));
+        let (b, lead_b) = join(&key("test/apart:1", &amd64, &anon, false));
+        let (c, lead_c) = join(&key("test/apart:1", &arm64, &user_a, false));
+        let (d, lead_d) = join(&key("test/apart:1", &arm64, &user_b, false));
         assert!(lead_b && lead_c && lead_d);
         for f in [&a, &b, &c, &d] {
             f.job.finish();
@@ -338,8 +357,8 @@ mod tests {
         assert_eq!(server_only_hdr, "anonymous");
         assert_eq!(auth_label(&empty_hdr), "anonymous");
 
-        let k1 = key("test/dedup:1", &resolve_platform(None), &empty_hdr);
-        let k2 = key("test/dedup:1", &resolve_platform(Some(&host_str)), &server_only_hdr);
+        let k1 = key("test/dedup:1", &resolve_platform(None), &empty_hdr, false);
+        let k2 = key("test/dedup:1", &resolve_platform(Some(&host_str)), &server_only_hdr, false);
         assert_eq!(k1, k2);
         let (a, lead_a) = join(&k1);
         let (b, lead_b) = join(&k2);
@@ -354,5 +373,35 @@ mod tests {
         assert!(up.starts_with("auth:"));
         assert!(!up.contains("super-secret-password") && !up.contains("alice"));
         assert_eq!(auth_label(&up).len(), 17);
+    }
+
+    /// A pull that may fall back to the other architecture is a different
+    /// job from one that may not: an Intel Mac pulling with no platform can
+    /// come back as arm64, an explicit platform cannot, and the emulator
+    /// state decides whether the fallback is there.
+    #[test]
+    fn a_pull_that_may_fall_back_is_a_different_job() {
+        let arm64 = resolve_platform(Some("linux/arm64"));
+        let amd64 = resolve_platform(Some("linux/amd64"));
+        // Intel Mac: no platform asked, anything but arm64 may come back arm64.
+        assert!(fallback_eligible(None, &amd64, true, false));
+        assert!(fallback_eligible(Some(""), &amd64, true, false));
+        assert!(!fallback_eligible(Some("linux/amd64"), &amd64, true, false), "a platform asked for is exact");
+        assert!(!fallback_eligible(None, &arm64, true, false), "already arm64");
+        // Apple silicon / Linux with a binfmt rule: the Rosetta direction.
+        assert!(fallback_eligible(None, &arm64, false, true));
+        assert!(!fallback_eligible(Some("linux/arm64"), &arm64, false, true));
+        assert!(!fallback_eligible(None, &amd64, false, true), "already amd64");
+        assert!(!fallback_eligible(None, &arm64, false, false), "no emulator, no fallback");
+
+        let anon = auth_key("");
+        let exact = key("test/fallback:1", &amd64, &anon, false);
+        let may = key("test/fallback:1", &amd64, &anon, true);
+        assert_ne!(exact, may);
+        let (a, lead_a) = join(&may);
+        let (b, lead_b) = join(&exact);
+        assert!(lead_a && lead_b, "a fallback pull must not be followed by an exact one");
+        a.job.finish();
+        b.job.finish();
     }
 }

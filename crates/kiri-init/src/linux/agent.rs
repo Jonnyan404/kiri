@@ -908,6 +908,10 @@ fn serve_loop(mut conn: File, paths: &Paths, node_daemon: Option<super::keeper::
                     }
                     continue;
                 }
+                Ok(Msg::RegisterEmulator { version }) => match super::emulator::register(version) {
+                    Ok(()) => Msg::Ack.encode(&mut out),
+                    Err(e) => Msg::Error(&format!("register qemu-aarch64: {e}")).encode(&mut out),
+                },
                 Ok(Msg::Update { id, limits }) => match live_pid(procs, id) {
                     Some(pid) => {
                         let cg = procs.get(&pid).and_then(|p| p.run.cgroup()).map(std::path::Path::to_path_buf).unwrap_or_else(|| paths.cgroup.join(id));

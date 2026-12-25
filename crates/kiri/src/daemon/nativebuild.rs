@@ -330,6 +330,13 @@ fn build_on_thread_in(body: &[u8], state: &Path, engine: &Arc<Engine>, w: &mut U
         Ok(a) => a,
         Err(e) => return api::reply(w, Err(e), 200),
     };
+    // A build for linux/arm64 on an Intel Mac runs its steps through
+    // qemu-aarch64, fetched on first use.
+    if ask.platform.as_deref().is_some_and(|p| p.to_ascii_lowercase().contains("arm64")) {
+        if let Err(e) = engine.ensure_emulator(&mut |_| {}) {
+            return api::reply(w, Err(Error::Io(io::Error::other(format!("qemu-aarch64 for linux/arm64 builds: {e}")))), 200);
+        }
+    }
     sweep_once();
     build_in(&ask, client_asked, state, engine, w)
 }

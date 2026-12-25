@@ -3487,6 +3487,10 @@ pub struct Engine {
     /// Set on macOS when a guest operation reports `/var/lib/kiri` read-only;
     /// cleared when a fresh VM boots.
     guest_storage_ro: std::sync::atomic::AtomicBool,
+    /// Whether the running Intel Mac guest has qemu-aarch64 registered with
+    /// binfmt_misc (`kiri-init`'s `RegisterEmulator` succeeded). Cleared when
+    /// a fresh VM boots, and set once it is registered, at boot or on demand.
+    emulator_registered: std::sync::atomic::AtomicBool,
     /// Swap in MiB the running VM booted with (macOS).
     swap_mib: std::sync::atomic::AtomicU64,
     /// Whether the running macOS VM booted with `VZNATNetworkDeviceAttachment`.
@@ -3817,6 +3821,7 @@ impl Engine {
             cpus: std::sync::atomic::AtomicUsize::new(vm_cpus()),
             disk_gb: std::sync::atomic::AtomicU64::new(vm_disk_gb()),
             guest_storage_ro: std::sync::atomic::AtomicBool::new(false),
+            emulator_registered: std::sync::atomic::AtomicBool::new(false),
             swap_mib: std::sync::atomic::AtomicU64::new(vm_swap_mib()),
             shared_nat: std::sync::atomic::AtomicBool::new(shared_nat()),
             running_hvf: std::sync::atomic::AtomicBool::new(kiri_vmm::hvf_active()),
@@ -4229,6 +4234,18 @@ impl Engine {
                 engine.on_event(link, ev);
             }
         })?);
+        // The arm64 emulator shared into an Intel guest: one downloaded
+        // before this boot is registered now, so arm64 images run straight
+        // away; one downloaded while the VM runs is registered by
+        // `ensure_emulator`.
+        self.emulator_registered.store(false, std::sync::atomic::Ordering::Release);
+        #[cfg(all(target_os = "macos", target_arch = "x86_64"))]
+        if crate::qemu::installed().is_some() {
+            match vm.register_emulator(crate::qemu::VERSION) {
+                Ok(()) => self.emulator_registered.store(true, std::sync::atomic::Ordering::Release),
+                Err(e) => crate::diag::warn!("qemu-aarch64 not registered; arm64 images will not run", error = e),
+            }
+        }
         // host.docker.internal: the guest dials back for each connection.
         vm.listen(super::ports::HOST_BOUND_PORT, Box::new(super::ports::serve_host_bound))?;
         // And for each client address sending UDP there.
@@ -4389,6 +4406,51 @@ impl Engine {
     /// The VM if it is awake; never boots it.
     fn awake(&self) -> Option<Arc<VmLink>> {
         self.link.lock().unwrap_or_else(|e| e.into_inner()).as_ref().filter(|vm| !vm.is_disconnected()).cloned()
+    }
+
+    /// Whether the running VM can run linux/arm64 images: on an Intel Mac,
+    /// whether `kiri-init` actually registered qemu-aarch64 in it — a file on
+    /// disk the guest never heard of does not count. With no VM running, an
+    /// installed emulator counts: the next boot registers it. Everywhere else
+    /// arm64 is native, so this is always true.
+    pub fn emulator_ready(&self) -> bool {
+        #[cfg(all(target_os = "macos", target_arch = "x86_64"))]
+        {
+            match self.awake() {
+                Some(_) => self.emulator_registered.load(std::sync::atomic::Ordering::Acquire),
+                None => crate::qemu::installed().is_some(),
+            }
+        }
+        #[cfg(not(all(target_os = "macos", target_arch = "x86_64")))]
+        {
+            true
+        }
+    }
+
+    /// Makes sure an Intel Mac's guest can run linux/arm64 images: downloads
+    /// qemu-aarch64 on first use and registers it in the running VM, so no
+    /// restart is needed. A no-op elsewhere, and when it is already ready.
+    /// `progress` hears the download's percent.
+    pub fn ensure_emulator(&self, progress: &mut dyn FnMut(u8)) -> io::Result<()> {
+        #[cfg(all(target_os = "macos", target_arch = "x86_64"))]
+        {
+            if self.emulator_ready() {
+                return Ok(());
+            }
+            crate::qemu::ensure(progress)?;
+            // A VM booted before the download never saw the share's binary:
+            // register it now. Without one, the next boot registers it.
+            if let Some(vm) = self.awake() {
+                vm.register_emulator(crate::qemu::VERSION)?;
+                self.emulator_registered.store(true, std::sync::atomic::Ordering::Release);
+            }
+            Ok(())
+        }
+        #[cfg(not(all(target_os = "macos", target_arch = "x86_64")))]
+        {
+            let _ = progress;
+            Ok(())
+        }
     }
 
     /// Allocates a fresh non-zero [`LinkId`] for a pod keeper.

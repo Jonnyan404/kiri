@@ -109,6 +109,9 @@ mod keeper_cli;
 mod addresses_cli;
 #[cfg(unix)]
 mod proxy_cli;
+// The arm64 emulator an Intel Mac's guest downloads on demand.
+#[cfg(unix)]
+mod qemu;
 #[cfg(unix)]
 mod registry_cli;
 #[cfg(unix)]

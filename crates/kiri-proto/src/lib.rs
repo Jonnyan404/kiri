@@ -102,8 +102,11 @@ pub const INPUT_WINDOW: usize = 4 << 20;
 /// container's program at once and run a pod's containers in namespaces of
 /// their own. 17 added `run_flags::PROFILE_NO_SPEC_ALLOW`: an older agent
 /// would install a CRI Localhost profile with `SECCOMP_FILTER_FLAG_SPEC_ALLOW`
-/// it does not list, leaving the speculative store bypass unmitigated.
-pub const PROTOCOL: u16 = 17;
+/// it does not list, leaving the speculative store bypass unmitigated. 18
+/// added `GuardPorts` and `RegisterEmulator`, answered by `Ack` or `Error`:
+/// an older agent's "unexpected" error would be taken as the reply to the
+/// next request.
+pub const PROTOCOL: u16 = 18;
 
 /// Wire/record version for per-pod keepers (`/run/kiri-keeper/<pod-id>/keeper`).
 pub const KEEPER_PROTOCOL: u16 = 1;
@@ -721,6 +724,11 @@ pub enum Msg<'a> {
     /// IPv6, including userspace-fallback bindings) to drop on `--internal`
     /// bridge `INPUT` chains. Answered by `Ack` or `Error`.
     GuardPorts { id: &'a str, specs: &'a str },
+    /// Host → guest: an arm64 emulator was just installed at
+    /// `/run/qemu/<version>/qemu-aarch64`; register it with binfmt_misc now,
+    /// so arm64 images run without restarting the VM. Answered by `Ack` or
+    /// `Error`. Intel Macs only.
+    RegisterEmulator { version: &'a str },
     /// Success, for requests with nothing else to say.
     Ack,
 }
@@ -1596,6 +1604,7 @@ pub mod kind {
     pub const REOPEN_LOG: u16 = 102;
     pub const RESUME: u16 = 103;
     pub const GUARD_PORTS: u16 = 104;
+    pub const REGISTER_EMULATOR: u16 = 105;
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -2016,6 +2025,7 @@ impl Msg<'_> {
                 put_str(o, id);
                 put_str(o, specs);
             }),
+            Msg::RegisterEmulator { version } => frame(out, kind::REGISTER_EMULATOR, |o| put_str(o, version)),
             Msg::SetTime(ns) => frame(out, kind::SET_TIME, |o| put_u64(o, ns)),
             Msg::Input { id, data } => frame(out, kind::INPUT, |o| {
                 put_str(o, id);
@@ -2409,6 +2419,7 @@ pub fn decode(frame: &[u8]) -> Result<Msg<'_>, DecodeError> {
         kind::REOPEN_LOG => Msg::ReopenLog { id: r.str()? },
         kind::RESUME => Msg::Resume,
         kind::GUARD_PORTS => Msg::GuardPorts { id: r.str()?, specs: r.str()? },
+        kind::REGISTER_EMULATOR => Msg::RegisterEmulator { version: r.str()? },
         kind::SET_TIME => Msg::SetTime(r.u64()?),
         kind::INPUT => Msg::Input { id: r.str()?, data: r.bytes()? },
         kind::CLOSE_STDIN => Msg::CloseStdin { id: r.str()? },
@@ -2545,6 +2556,12 @@ mod tests {
         m.encode(&mut buf);
         assert_eq!(frame_len(buf[..4].try_into().unwrap()).unwrap(), buf.len());
         assert_eq!(decode(&buf).unwrap(), m);
+    }
+
+    #[test]
+    fn the_register_emulator_request_round_trips() {
+        round(Msg::RegisterEmulator { version: "10.0.13" });
+        round(Msg::RegisterEmulator { version: "" });
     }
 
     #[test]

@@ -280,6 +280,7 @@ impl Guest {
             agent_port: kiri_proto::HOST_PORT,
             disk: if opts.data_disk { linux_agent_data()? } else { None },
             share: None,
+            emulator: None,
             rosetta_tag: None,
             nat_mac: None,
             nat_userspace: false,
@@ -352,6 +353,11 @@ impl Guest {
             dns_resolver: Some(kiri_vmm::DnsResolver(std::sync::Arc::new(crate::daemon::dns::resolve_wire_query))),
             // The Mac's folders a bind mount may name: /mnt/mac in the guest.
             share: opts.data_disk.then(mac_share),
+            // arm64 images on an Intel Mac: qemu-user, shared in as Rosetta
+            // is. The folder is shared whenever the data disk is (read-only),
+            // so one downloaded while the VM runs shows up without a restart;
+            // `kiri-init` registers it when the daemon says so.
+            emulator: if opts.data_disk { emulator_share() } else { None },
             rosetta_tag: (opts.data_disk && !kiri_vmm::hvf_active()).then(|| "rosetta".to_owned()),
             nested_virtualization,
             fast_cores: opts.fast_cores.unwrap_or_else(crate::daemon::engine::fast_cores),
@@ -764,6 +770,28 @@ fn mac_address() -> io::Result<String> {
 pub const KERNEL: &str = "bzImage";
 #[cfg(not(target_arch = "x86_64"))]
 pub const KERNEL: &str = "Image";
+
+/// The folder shared into an Intel guest as `/run/qemu`: `~/.kiri/qemu`
+/// (or `KIRI_QEMU_DIR`), made if missing, as `(folder, virtiofs tag)`. None
+/// on Apple silicon, whose guest runs arm64 natively. The whole folder is
+/// shared, not just one version: the daemon downloads into it while the VM
+/// runs, and the guest mounts it once at boot.
+#[cfg(all(target_os = "macos", target_arch = "x86_64"))]
+fn emulator_share() -> Option<(PathBuf, String)> {
+    let root = crate::qemu::root()?;
+    if let Err(e) = std::fs::create_dir_all(&root) {
+        crate::diag::warn!("qemu share folder not made; arm64 images will not run", folder = root.display(), error = e);
+        return None;
+    }
+    Some((root, crate::qemu::TAG.to_owned()))
+}
+
+/// Only an Intel Mac's guest runs arm64 images through qemu-user; elsewhere
+/// arm64 is native, and this crate also builds for Linux hosts.
+#[cfg(not(all(target_os = "macos", target_arch = "x86_64")))]
+fn emulator_share() -> Option<(PathBuf, String)> {
+    None
+}
 
 /// Whether this process runs under Rosetta (`sysctl.proc_translated`).
 #[cfg(all(target_os = "macos", target_arch = "x86_64"))]

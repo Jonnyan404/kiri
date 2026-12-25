@@ -778,6 +778,14 @@ pub fn create_for_buildx(engine: &Engine, req: &Request) -> Option<Result<Value,
     if req.query("name").map(|n| n.trim_start_matches('/')) != Some(container_name().as_str()) {
         return None;
     }
+    // A buildx build is about to make its builder. On an Intel Mac fetch
+    // qemu-aarch64 now if it is not set up: buildx talks to buildkitd
+    // directly, so the daemon cannot see whether the build asks for
+    // linux/arm64, and the guest needs the emulator registered before the
+    // first arm64 step runs.
+    if let Err(e) = engine.ensure_emulator(&mut |_| {}) {
+        crate::diag::warn!("qemu-aarch64 not installed; linux/arm64 build steps will not run", error = e);
+    }
     let requested = if req.body.is_empty() {
         None
     } else {
@@ -1385,6 +1393,13 @@ pub fn build(req: &Request, engine: &Arc<Engine>, w: &mut UnixStream, r: &mut Bu
 
 fn run(req: &Request, engine: &Engine, o: &mut Options, r: &mut BufReader<UnixStream>, out: &mut Out<'_>, probe: &UnixStream) -> Result<Vec<kiri_image::Image>, String> {
     let quiet = o.quiet;
+    // A build for linux/arm64 on an Intel Mac runs its steps through
+    // qemu-aarch64, fetched on first use.
+    if o.platform.contains("arm64") {
+        if let Err(e) = engine.ensure_emulator(&mut |_| {}) {
+            return Err(format!("qemu-aarch64 for linux/arm64 builds: {e}"));
+        }
+    }
     let (id, _busy) = ensure_running(engine, &mut |m| {
         if !quiet {
             out.stream(&format!("{m}\n"));

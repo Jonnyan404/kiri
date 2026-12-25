@@ -689,25 +689,58 @@ fn go_arch() -> &'static str {
 }
 
 /// On an Intel Mac the VM is x86-64 and there is no Rosetta for Linux:
-/// amd64 images run natively, and Kiri does not emulate Arm (no qemu), so
-/// an image with no amd64 build is refused with the reason rather than
-/// failing later with `exec format error`. `None` elsewhere, and when
-/// `platforms` has a linux/amd64 one.
-fn intel_mac_refusal(image: &str, platforms: &[String]) -> Option<String> {
+/// amd64 images run natively, and arm64 ones only through qemu-user, once
+/// the daemon has downloaded it and the running VM actually registered it
+/// (`Engine::emulator_ready`). Every other architecture (arm/v7, riscv64,
+/// s390x, …) stays refused with the reason rather than failing later with
+/// `exec format error`. `None` elsewhere, and when `platforms` has a
+/// linux/amd64 build or, with `arm64_ready`, a linux/arm64 one.
+fn intel_mac_refusal(image: &str, platforms: &[String], arm64_ready: bool) -> Option<String> {
     if !cfg!(all(target_os = "macos", target_arch = "x86_64")) {
         return None;
     }
-    amd64_only_refusal(image, platforms)
-}
-
-fn amd64_only_refusal(image: &str, platforms: &[String]) -> Option<String> {
-    if platforms.iter().any(|p| p == "linux/amd64" || p.starts_with("linux/amd64/")) {
+    let is_amd64 = |p: &String| p == "linux/amd64" || p.starts_with("linux/amd64/");
+    let is_arm64 = |p: &String| p == "linux/arm64" || p.starts_with("linux/arm64/");
+    if platforms.iter().any(is_amd64) || (arm64_ready && platforms.iter().any(is_arm64)) {
         return None;
     }
     let built = if platforms.is_empty() { "no platform Kiri can run".to_owned() } else { platforms.join(", ") };
-    Some(format!(
-        "{image} is built for {built}, and this Intel Mac runs linux/amd64 images (Kiri does not emulate Arm): use an image with a linux/amd64 build"
-    ))
+    Some(if arm64_ready {
+        format!("{image} is built for {built}, and this Intel Mac runs linux/amd64 and linux/arm64 images: use an image with one of those builds")
+    } else if platforms.iter().any(is_arm64) {
+        format!("{image} is built for {built}, and this Intel Mac runs linux/amd64 images (linux/arm64 needs qemu-aarch64, which is not set up): use an image with a linux/amd64 build")
+    } else {
+        format!("{image} is built for {built}, and this Intel Mac runs linux/amd64 images (Kiri does not emulate Arm): use an image with a linux/amd64 build")
+    })
+}
+
+/// Makes sure an Intel Mac's guest can run linux/arm64 images, downloading
+/// qemu-aarch64 on first use and saying so on the pull's stream; a no-op
+/// elsewhere and when it is already ready. `line` writes a progress line.
+fn ensure_emulator(engine: &Engine, line: &dyn Fn(Value)) -> Result<(), String> {
+    if engine.emulator_ready() {
+        return Ok(());
+    }
+    line(json!({"status": format!("Downloading qemu-aarch64 {} for linux/arm64 emulation", crate::qemu::VERSION)}));
+    let mut last = 255u8;
+    engine
+        .ensure_emulator(&mut |pct| {
+            if pct != last {
+                last = pct;
+                line(json!({"status": format!("Downloading qemu-aarch64 {}", crate::qemu::VERSION), "progressDetail": {"current": pct, "total": 100}}));
+            }
+        })
+        .map_err(|e| format!("qemu-aarch64 for linux/arm64 images: {e}"))?;
+    line(json!({"status": "qemu-aarch64 ready"}));
+    Ok(())
+}
+
+/// Whether a pull that resolved to no image for `wanted` should retry as
+/// linux/arm64 through qemu: only on an Intel Mac (`intel_qemu`), only when
+/// no platform was asked for, the request was not for arm64 already, and the
+/// image has a linux/arm64 build.
+fn arm64_fallback(wanted: &Platform, available: &[String], platform_query: Option<&str>, intel_qemu: bool) -> bool {
+    intel_qemu && platform_query.is_none_or(str::is_empty) && wanted.architecture != "arm64" && available.iter().any(|a| a == "linux/arm64")
 }
 
 /// The kernel containers run on, as `uname -r` prints it. On Linux (native
@@ -2256,7 +2289,15 @@ fn pull(req: &Request, engine: &Engine, caller: &Caller, w: &mut UnixStream) -> 
     let wanted = super::pulls::resolve_platform(req.query("platform"));
     let auth = super::pulls::auth_key(req.header("x-registry-auth").unwrap_or_default());
     let auth_label = super::pulls::auth_label(&auth);
-    let key = super::pulls::key(&reference.short(), &wanted, &auth);
+    // A pull that may fall back to the other architecture (qemu on an Intel
+    // Mac, Rosetta on Apple silicon) is a different job from one that may not.
+    let fallback = super::pulls::fallback_eligible(
+        req.query("platform"),
+        &wanted,
+        cfg!(all(target_os = "macos", target_arch = "x86_64")),
+        amd64_runs(),
+    );
+    let key = super::pulls::key(&reference.short(), &wanted, &auth, fallback);
     let (follower, lead) = super::pulls::join(&key);
     if !lead {
         crate::diag::info!("image pull joined one under way", image = reference.short(), platform = wanted, auth = auth_label);
@@ -2324,6 +2365,15 @@ fn run_pull(req: &Request, engine: &Engine, reference: &Reference, wanted: &Plat
     }
     let tee_owner = engine.pull_tee(!loopback);
     let tee = tee_owner.as_ref().map(|t| t as &dyn kiri_image::registry::LayerTee);
+    // An Intel Mac runs linux/arm64 images through qemu-aarch64, downloaded
+    // the first time one is asked for: before the pull, so the guest has it
+    // registered by the time the image is there.
+    if wanted.os == "linux" && wanted.architecture == "arm64" {
+        if let Err(e) = ensure_emulator(engine, &line) {
+            line(json!({"errorDetail": {"message": e}, "error": e}));
+            return;
+        }
+    }
     let mut result = client.pull_tee(&engine.store, reference, wanted, &on_progress, &job.cancel, tee);
     // An image built only for amd64 runs through Rosetta, as on Docker Desktop.
     if let Err(kiri_image::registry::Error::NoPlatform { available, .. }) = &result {
@@ -2332,6 +2382,20 @@ fn run_pull(req: &Request, engine: &Engine, reference: &Reference, wanted: &Plat
         if req.query("platform").is_none_or(str::is_empty) && *wanted != amd64 && available.iter().any(|a| a == "linux/amd64") && amd64_runs() {
             line(json!({"status": format!("{} has no {wanted} image; using linux/amd64 through Rosetta", reference.short())}));
             result = client.pull_tee(&engine.store, reference, &amd64, &on_progress, &job.cancel, tee);
+        }
+    }
+    // On an Intel Mac an arm64-only image runs through qemu, downloaded on
+    // first use; the retry streams and unpacks layers like any pull (`tee`).
+    if let Err(kiri_image::registry::Error::NoPlatform { available, .. }) = &result {
+        engine.sync_vmm_if_asleep();
+        let arm64 = Platform { os: "linux".into(), architecture: "arm64".into() };
+        if arm64_fallback(wanted, available, req.query("platform"), cfg!(all(target_os = "macos", target_arch = "x86_64"))) {
+            if let Err(e) = ensure_emulator(engine, &line) {
+                line(json!({"errorDetail": {"message": e}, "error": e}));
+                return;
+            }
+            line(json!({"status": format!("{} has no {wanted} image; using linux/arm64 through qemu", reference.short())}));
+            result = client.pull_tee(&engine.store, reference, &arm64, &on_progress, &job.cancel, tee);
         }
     }
     // Release stream-unpack guards and layer pins right after `pull_tee` has
@@ -2354,7 +2418,7 @@ fn run_pull(req: &Request, engine: &Engine, reference: &Reference, wanted: &Plat
             crate::diag::warn!("image pull failed", image = reference.short(), error = e);
             let mut message = e.to_string();
             if let kiri_image::registry::Error::NoPlatform { available, .. } = &e {
-                if let Some(why) = intel_mac_refusal(&reference.short(), available) {
+                if let Some(why) = intel_mac_refusal(&reference.short(), available, engine.emulator_ready()) {
                     message = why;
                 }
             }
@@ -5027,9 +5091,6 @@ fn create_inner(req: &Request, engine: &Engine, caller: &Caller, record_wsl_dist
     let (image, _blob_pins, _layer_pin) = engine
         .image_pinned_with_layers(image_name)?
         .ok_or_else(|| Error::NotFound(format!("No such image: {image_name}")))?;
-    if let Some(why) = intel_mac_refusal(image_name, std::slice::from_ref(&image.platform)) {
-        return Err(Error::BadRequest(why));
-    }
     // A local image for another platform is not the one asked for: the CLI
     // pulls the right one when told there is none.
     if let Some(raw_p) = req.query("platform").filter(|p| !p.is_empty())
@@ -5038,6 +5099,16 @@ fn create_inner(req: &Request, engine: &Engine, caller: &Caller, record_wsl_dist
         if !Platform::matches_spec(&image.platform, &spec) {
             return Err(Error::NotFound(format!("No such image: {image_name} for {raw_p}")));
         }
+    }
+    // A local linux/arm64 image on an Intel Mac: fetch the emulator on first
+    // use, so running an image already in the store needs no pull first.
+    if image.platform.starts_with("linux/arm64") && !engine.emulator_ready() {
+        if let Err(e) = engine.ensure_emulator(&mut |_| {}) {
+            crate::diag::warn!("qemu-aarch64 not installed", error = e);
+        }
+    }
+    if let Some(why) = intel_mac_refusal(image_name, std::slice::from_ref(&image.platform), engine.emulator_ready()) {
+        return Err(Error::BadRequest(why));
     }
     // The image's own config, for what Kiri's image model does not keep.
     let image_cfg = image_config_json(engine, &image.config_digest);
@@ -9835,16 +9906,48 @@ mod tests {
     }
 
     #[test]
-    fn intel_macs_refuse_images_without_amd64() {
+    fn intel_macs_refuse_images_without_amd64_or_qemu_arm64() {
         let p = |v: &[&str]| v.iter().map(|s| s.to_string()).collect::<Vec<_>>();
-        assert_eq!(amd64_only_refusal("alpine", &p(&["linux/amd64"])), None);
-        assert_eq!(amd64_only_refusal("x", &p(&["linux/arm64", "linux/amd64/v3"])), None);
-        let why = amd64_only_refusal("arm-only:1", &p(&["linux/arm64", "linux/arm/v7"])).unwrap();
-        assert!(why.starts_with("arm-only:1 is built for linux/arm64, linux/arm/v7, and this Intel Mac runs linux/amd64"), "{why}");
         // Everywhere but an Intel Mac this never refuses.
         if !cfg!(all(target_os = "macos", target_arch = "x86_64")) {
-            assert_eq!(intel_mac_refusal("arm-only", &p(&["linux/arm64"])), None);
+            assert_eq!(intel_mac_refusal("arm-only", &p(&["linux/arm64"]), false), None);
+            assert_eq!(intel_mac_refusal("riscv", &p(&["linux/riscv64"]), false), None);
+            return;
         }
+        // amd64 runs natively, with or without the emulator.
+        for arm64 in [false, true] {
+            assert_eq!(intel_mac_refusal("alpine", &p(&["linux/amd64"]), arm64), None);
+            assert_eq!(intel_mac_refusal("x", &p(&["linux/arm64", "linux/amd64/v3"]), arm64), None);
+        }
+        // arm64 runs only when the guest actually has the emulator registered.
+        assert_eq!(intel_mac_refusal("arm-only", &p(&["linux/arm64"]), true), None);
+        assert_eq!(intel_mac_refusal("arm-only", &p(&["linux/arm64/v8"]), true), None);
+        let why = intel_mac_refusal("arm-only:1", &p(&["linux/arm64"]), false).unwrap();
+        assert!(why.starts_with("arm-only:1 is built for linux/arm64, and this Intel Mac runs linux/amd64"), "{why}");
+        assert!(why.contains("qemu-aarch64"), "{why}");
+        // arm64 is the only emulated architecture: arm/v7, riscv64, s390x stay refused.
+        for other in ["linux/arm/v7", "linux/riscv64", "linux/s390x"] {
+            let why = intel_mac_refusal("x", &p(&[other]), true).unwrap();
+            assert!(why.contains("linux/amd64 and linux/arm64"), "{why}");
+            assert!(intel_mac_refusal("x", &p(&[other]), false).is_some());
+        }
+        let why = intel_mac_refusal("arm-only:1", &p(&["linux/arm64", "linux/arm/v7"]), false).unwrap();
+        assert!(why.starts_with("arm-only:1 is built for linux/arm64, linux/arm/v7, and this Intel Mac runs linux/amd64"), "{why}");
+    }
+
+    /// run_pull's arm64 fallback: only with no platform asked for, an image
+    /// with a linux/arm64 build, and on an Intel Mac.
+    #[test]
+    fn only_an_intel_mac_falls_back_to_arm64_through_qemu() {
+        let amd64 = Platform { os: "linux".into(), architecture: "amd64".into() };
+        let arm64 = Platform { os: "linux".into(), architecture: "arm64".into() };
+        let avail = |v: &[&str]| v.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+        assert!(arm64_fallback(&amd64, &avail(&["linux/arm64"]), None, true));
+        assert!(arm64_fallback(&amd64, &avail(&["linux/arm64"]), Some(""), true));
+        assert!(!arm64_fallback(&amd64, &avail(&["linux/arm64"]), Some("linux/amd64"), true), "an explicit platform never falls back");
+        assert!(!arm64_fallback(&arm64, &avail(&["linux/arm64"]), None, true));
+        assert!(!arm64_fallback(&amd64, &avail(&["linux/arm/v7"]), None, true));
+        assert!(!arm64_fallback(&amd64, &avail(&["linux/arm64"]), None, false), "not an Intel Mac");
     }
 
     #[test]
